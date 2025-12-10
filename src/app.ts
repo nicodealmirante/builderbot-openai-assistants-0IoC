@@ -1,119 +1,162 @@
-import "dotenv/config"
-import { createBot, createProvider, createFlow, addKeyword, EVENTS } from '@builderbot/bot'
-import { MemoryDB } from '@builderbot/bot'
+import 'dotenv/config'
+import {
+  createBot,
+  createProvider,
+  createFlow,
+  addKeyword,
+  EVENTS,
+  MemoryDB
+} from '@builderbot/bot'
 import { BaileysProvider } from '@builderbot/provider-baileys'
-import { toAsk, httpInject } from "@builderbot-plugins/openai-assistants"
-import { typing } from "./utils/presence"
+import { toAsk, httpInject } from '@builderbot-plugins/openai-assistants'
 
 /** Puerto en el que se ejecutará el servidor */
 const PORT = process.env.PORT ?? 3008
-/** ID del asistente de OpenAI */
+/** ID del asistente de OpenAI (configuralo en la consola con personalidad CHAVITO) */
 const ASSISTANT_ID = process.env.ASSISTANT_ID ?? ''
-const userQueues = new Map();
-const userLocks = new Map(); // New lock mechanism
+
+/** Colas por usuario */
+const userQueues = new Map()
+const userLocks = new Map()
 
 /**
- * Function to process the user's message by sending it to the OpenAI API
- * and sending the response back to the user.
+ * Simular "escribiendo..." sin archivo extra
+ */
+const typing = async (ctx, provider) => {
+  try {
+    // algunos providers usan sendPresenceUpdate
+    await provider.sendPresenceUpdate('composing', ctx.from)
+  } catch (e) {
+    console.warn('No se pudo enviar presencia de typing, pero sigo igual.')
+  }
+}
+
+/**
+ * Procesar mensaje del usuario con OpenAI Assistant
  */
 const processUserMessage = async (ctx, { flowDynamic, state, provider }) => {
-    await typing(ctx, provider);
-    const response = await toAsk(ASSISTANT_ID, ctx.body, state);
+  await typing(ctx, provider)
 
-    // Split the response into chunks and send them sequentially
-    const chunks = response.split(/\n\n+/);
-    for (const chunk of chunks) {
-        const cleanedChunk = chunk.trim().replace(/【.*?】[ ] /g, "");
-        await flowDynamic([{ body: cleanedChunk }]);
-    }
-};
+  // Mensaje del usuario
+  const userText = ctx.body || ''
+
+  // Llamada al assistant (que ya tiene dentro la "personalidad Chavito")
+  const response = await toAsk(ASSISTANT_ID, userText, state)
+
+  // Cortar en párrafos y mandar uno por uno
+  const chunks = String(response).split(/\n\n+/)
+  for (const chunk of chunks) {
+    const cleanedChunk = chunk.trim().replace(/【.*?】[ ]?/g, '')
+    if (!cleanedChunk) continue
+    await flowDynamic([{ body: cleanedChunk }])
+  }
+}
 
 /**
- * Function to handle the queue for each user.
+ * Manejo de cola por usuario
  */
 const handleQueue = async (userId) => {
-    const queue = userQueues.get(userId);
-    
-    if (userLocks.get(userId)) {
-        return; // If locked, skip processing
-    }
+  const queue = userQueues.get(userId)
 
+  if (!queue || queue.length === 0) return
+  if (userLocks.get(userId)) return
+
+  userLocks.set(userId, true)
+
+  try {
     while (queue.length > 0) {
-        userLocks.set(userId, true); // Lock the queue
-        const { ctx, flowDynamic, state, provider } = queue.shift();
-        try {
-            await processUserMessage(ctx, { flowDynamic, state, provider });
-        } catch (error) {
-            console.error(`Error processing message for user ${userId}:`, error);
-        } finally {
-            userLocks.set(userId, false); // Release the lock
-        }
+      const { ctx, flowDynamic, state, provider } = queue.shift()
+      await processUserMessage(ctx, { flowDynamic, state, provider })
+    }
+  } catch (error) {
+    console.error(`Error procesando mensajes para user ${userId}:`, error)
+  } finally {
+    userLocks.set(userId, false)
+    userQueues.delete(userId)
+    userLocks.delete(userId)
+  }
+}
+
+/**
+ * Flujo de bienvenida estilo CHAVITO
+ */
+const welcomeFlow = addKeyword(BaileysProvider, MemoryDB)(EVENTS.WELCOME)
+  .addAction(async (ctx, { flowDynamic }) => {
+    // saludo inicial en tono Chavito
+    await flowDynamic([
+      {
+        body:
+          'Hola, soy Chavito 👋\n' +
+          'Te doy una mano con las encomiendas a los penales.\n\n' +
+          'Podés decirme directamente lo que necesitás.\n' +
+          'Ejemplos:\n' +
+          '- "Quiero mandar una caja a la unidad 28 con yerba y jabón"\n' +
+          '- "Quiero saber el estado de mi pedido"\n'
+      }
+    ])
+  })
+  .addAction(async (ctx, { flowDynamic, state, provider }) => {
+    const userId = ctx.from
+
+    if (!userQueues.has(userId)) {
+      userQueues.set(userId, [])
     }
 
-    userLocks.delete(userId); // Remove the lock once all messages are processed
-    userQueues.delete(userId); // Remove the queue once all messages are processed
-};
+    const queue = userQueues.get(userId)
+    queue.push({ ctx, flowDynamic, state, provider })
+
+    // Si es el único mensaje en la cola, arrancamos
+    if (!userLocks.get(userId) && queue.length === 1) {
+      await handleQueue(userId)
+    }
+  })
 
 /**
- * Flujo de bienvenida que maneja las respuestas del asistente de IA
- * @type {import('@builderbot/bot').Flow<BaileysProvider, MemoryDB>}
+ * Flujo para cualquier mensaje de texto (no solo el primero)
+ * Esto hace que Chavito responda siempre, no solo en el WELCOME
  */
-const welcomeFlow = addKeyword<BaileysProvider, MemoryDB>(EVENTS.WELCOME)
-    .addAction(async (ctx, { flowDynamic, state, provider }) => {
-        const userId = ctx.from; // Use the user's ID to create a unique queue for each user
+const anyTextFlow = addKeyword(BaileysProvider, MemoryDB)(['*'])
+  .addAction(async (ctx, { flowDynamic, state, provider }) => {
+    const userId = ctx.from
 
-        if (!userQueues.has(userId)) {
-            userQueues.set(userId, []);
-        }
+    if (!userQueues.has(userId)) {
+      userQueues.set(userId, [])
+    }
 
-        const queue = userQueues.get(userId);
-        queue.push({ ctx, flowDynamic, state, provider });
+    const queue = userQueues.get(userId)
+    queue.push({ ctx, flowDynamic, state, provider })
 
-        // If this is the only message in the queue, process it immediately
-        if (!userLocks.get(userId) && queue.length === 1) {
-            await handleQueue(userId);
-        }
-    });
+    if (!userLocks.get(userId) && queue.length === 1) {
+      await handleQueue(userId)
+    }
+  })
 
 /**
- * Función principal que configura y inicia el bot
- * @async
- * @returns {Promise<void>}
+ * Función principal que configura e inicia el bot
  */
 const main = async () => {
-    /**
-     * Flujo del bot
-     * @type {import('@builderbot/bot').Flow<BaileysProvider, MemoryDB>}
-     */
-    const adapterFlow = createFlow([welcomeFlow]);
+  const adapterFlow = createFlow([welcomeFlow, anyTextFlow])
 
-    /**
-     * Proveedor de servicios de mensajería
-     * @type {BaileysProvider}
-     */
-    const adapterProvider = createProvider(BaileysProvider, {
-        groupsIgnore: true,
-        readStatus: false,
-    });
+  const adapterProvider = createProvider(BaileysProvider, {
+    groupsIgnore: true,
+    readStatus: false
+  })
 
-    /**
-     * Base de datos en memoria para el bot
-     * @type {MemoryDB}
-     */
-    const adapterDB = new MemoryDB();
+  const adapterDB = new MemoryDB()
 
-    /**
-     * Configuración y creación del bot
-     * @type {import('@builderbot/bot').Bot<BaileysProvider, MemoryDB>}
-     */
-    const { httpServer } = await createBot({
-        flow: adapterFlow,
-        provider: adapterProvider,
-        database: adapterDB,
-    });
+  const { httpServer } = await createBot({
+    flow: adapterFlow,
+    provider: adapterProvider,
+    database: adapterDB
+  })
 
-    httpInject(adapterProvider.server);
-    httpServer(+PORT);
-};
+  // Esto expone el panel + QR de BuilderBot
+  httpInject(adapterProvider.server)
+  httpServer(+PORT)
 
-main();
+  console.log(`🤖 CHAVITO BuilderBot arriba en puerto ${PORT}`)
+}
+
+main().catch((e) => {
+  console.error('Error iniciando CHAVITO bot:', e)
+})
